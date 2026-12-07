@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -57,9 +56,8 @@ var (
 	udpQueue  chan C.PacketAdapter
 	udpInOnce sync.Once
 
-	// Outbound Rule. SetMode writes it from the REST API and the executor while
-	// connection goroutines read it, so it is atomic like findProcessMode below.
-	mode = atomic.NewInt32Enum(Rule)
+	// Outbound Rule
+	mode = Rule
 
 	// default timeout for UDP session
 	udpTimeout = 60 * time.Second
@@ -70,8 +68,6 @@ var (
 	sniffingEnable    = false
 
 	ruleUpdateCallback = utils.NewCallback[P.RuleProvider]()
-
-	countryCodeRegex = regexp.MustCompile(`(?i)^[A-Z]{2}$`)
 )
 
 type tunnel struct{}
@@ -207,12 +203,16 @@ func Listeners() map[string]C.InboundListener {
 }
 
 // UpdateRules handle update rules
-func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, rp map[string]P.RuleProvider) {
+func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, newRuleProviders map[string]P.RuleProvider) (oldRules []C.Rule, oldSubRule map[string][]C.Rule, oldRuleProviders map[string]P.RuleProvider) {
 	configMux.Lock()
+	oldRules = rules
+	oldSubRule = subRules
+	oldRuleProviders = ruleProviders
 	rules = newRules
-	ruleProviders = rp
+	ruleProviders = newRuleProviders
 	subRules = newSubRule
 	configMux.Unlock()
+	return
 }
 
 // Proxies return all proxies
@@ -231,11 +231,14 @@ func RuleProviders() map[string]P.RuleProvider {
 }
 
 // UpdateProxies handle update proxies
-func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
+func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) (oldProxies map[string]C.Proxy, oldProviders map[string]P.ProxyProvider) {
 	configMux.Lock()
+	oldProxies = proxies
+	oldProviders = providers
 	proxies = newProxies
 	providers = newProviders
 	configMux.Unlock()
+	return
 }
 
 func UpdateListeners(newListeners map[string]C.InboundListener) {
@@ -253,12 +256,12 @@ func UpdateSniffer(dispatcher *sniffer.Dispatcher) {
 
 // Mode return current mode
 func Mode() TunnelMode {
-	return mode.Load()
+	return mode
 }
 
 // SetMode change the mode of tunnel
 func SetMode(m TunnelMode) {
-	mode.Store(m)
+	mode = m
 }
 
 func FindProcessMode() process.FindProcessMode {
@@ -284,48 +287,6 @@ func fixMetadata(metadata *C.Metadata) {
 		metadata.DstIP = ip.Unmap()
 		metadata.Host = ""
 	}
-}
-
-// ebpfBypassedDirect honours an eBPF bypass that TUN took over.
-//
-// A destination the eBPF inbound bypasses is one the kernel already let past
-// the redirect; it only arrives here because TUN auto-route pointed the routing
-// table at the TUN device. Matching it against the rules is what turns the
-// bypass into a black hole: the rules were written expecting these destinations
-// never to arrive, so they fall through to the final rule, and a LAN or
-// geo-restricted address handed to a remote proxy simply times out. Connecting
-// it directly is what the bypass asked for in the first place.
-//
-// Only TUN-sourced flows qualify. Every other inbound was addressed on purpose,
-// so its traffic is the user's explicit request to route something, not a side
-// effect of a route the eBPF policy tried to leave alone.
-//
-// And only in rule mode. Global and direct mode are standing instructions about
-// where every flow goes, so overriding them here would contradict the user --
-// and silently, because a bypassed connection carries no rule and logMetadata
-// reports a nil rule under global mode as "using GLOBAL", which is exactly the
-// proxy such a connection did not use. Direct mode would pick DIRECT anyway, so
-// nothing is lost by leaving both to the mode switch below.
-func ebpfBypassedDirect(metadata *C.Metadata, decidedMode TunnelMode) (C.Proxy, bool) {
-	if decidedMode != Rule {
-		return nil, false
-	}
-	// The address check is an early-out rather than a guard: a cleared DstIP --
-	// what preHandleMetadata leaves behind once a fake-ip maps back to its domain
-	// -- carries no address family, so the lookup below could not match it anyway.
-	if metadata.Type != C.TUN || !metadata.DstIP.IsValid() {
-		return nil, false
-	}
-	if !resolver.EBPFBypassedDirect(metadata.DstIP) {
-		return nil, false
-	}
-	direct, exist := proxies["DIRECT"]
-	if !exist {
-		return nil, false
-	}
-	log.Debugln("[Rule] %s is bypassed by the eBPF inbound, connecting directly instead of matching rules",
-		metadata.RemoteAddress())
-	return direct, true
 }
 
 func needLookupIP(metadata *C.Metadata) bool {
@@ -360,18 +321,7 @@ func preHandleMetadata(metadata *C.Metadata) error {
 	return nil
 }
 
-// findProcessName is process.FindProcessName; tests swap it to play a platform
-// whose lookup finds the socket's owner but not its process.
-var findProcessName = process.FindProcessName
-
-// resolveMetadata reports the mode it decided under, so the log line for the
-// connection names the same mode the routing did. Reading the global again when
-// the line is written would let a mode change land in between and rename a
-// connection that was already dialled.
-func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, decidedMode TunnelMode, err error) {
-	// One read for the whole decision, reported back so the log line cannot name
-	// a different one.
-	decidedMode = mode.Load()
+func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
 	if metadata.SpecialProxy != "" {
 		var exist bool
 		proxy, exist = proxies[metadata.SpecialProxy]
@@ -379,9 +329,6 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, decidedM
 			err = fmt.Errorf("proxy %s not found", metadata.SpecialProxy)
 		}
 		return
-	}
-	if direct, ok := ebpfBypassedDirect(metadata, decidedMode); ok {
-		return direct, nil, decidedMode, nil
 	}
 	var (
 		resolved             bool
@@ -413,17 +360,13 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, decidedM
 				attemptProcessLookup = false
 				if !features.CMFA {
 					// normal check for process
-					uid, path, err := findProcessName(metadata.NetWork.String(), metadata.SrcIP, int(metadata.SrcPort))
-					// On Linux the uid is the socket's owner from netlink, and the
-					// error may only mean the /proc search for its inode missed (a
-					// short-lived socket, a process in another PID namespace). UID
-					// rules need nothing more, so keep it; other platforms return 0.
-					metadata.Uid = uid
+					uid, path, err := process.FindProcessName(metadata.NetWork.String(), metadata.SrcIP, int(metadata.SrcPort))
 					if err != nil {
 						log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
 					} else {
 						metadata.Process = filepath.Base(path)
 						metadata.ProcessPath = path
+						metadata.Uid = uid
 
 						if pkg, err := process.FindPackageName(metadata); err == nil { // for android (not CMFA) package names
 							metadata.Process = pkg
@@ -462,7 +405,7 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, decidedM
 		helper.FindProcess = nil
 	}
 
-	switch decidedMode {
+	switch mode {
 	case Direct:
 		proxy = proxies["DIRECT"]
 	case Global:
@@ -521,7 +464,7 @@ func handleUDPConn(packet C.PacketAdapter) {
 
 			_ = preHandleMetadata(metadata) // error was pre-checked
 
-			proxy, rule, decidedMode, err := resolveMetadata(metadata)
+			proxy, rule, err := resolveMetadata(metadata)
 			if err != nil {
 				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
 				return nil, nil, err
@@ -538,15 +481,9 @@ func handleUDPConn(packet C.PacketAdapter) {
 			if err != nil {
 				return nil, nil, err
 			}
-			logMetadata(metadata, rule, decidedMode, rawPc)
+			logMetadata(metadata, rule, rawPc)
 
-			// recover info to dialMetadata for smart
-			dialMetadata.Host = metadata.Host
-
-			pc := rawPc
-			if proxy.Type() != C.Dns {
-				pc = statistic.NewUDPTracker(rawPc, statistic.DefaultManager, dialMetadata, rule, 0, 0, true)
-			}
+			pc := statistic.NewUDPTracker(rawPc, statistic.DefaultManager, metadata, rule, 0, 0, true)
 
 			sender.AddMapping(originMetadata, dialMetadata)
 			oAddrPort := dialMetadata.AddrPort()
@@ -621,7 +558,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 		}()
 	}
 
-	proxy, rule, decidedMode, err := resolveMetadata(metadata)
+	proxy, rule, err := resolveMetadata(metadata)
 	if err != nil {
 		log.Warnln("[Metadata] parse failed: %s", err.Error())
 		return
@@ -680,14 +617,9 @@ func handleTCPConn(connCtx C.ConnContext) {
 	if err != nil {
 		return
 	}
-	logMetadata(metadata, rule, decidedMode, remoteConn)
+	logMetadata(metadata, rule, remoteConn)
 
-	// recover info to dialMetadata for smart
-	dialMetadata.Host = metadata.Host
-
-	if proxy.Type() != C.Dns {
-		remoteConn = statistic.NewTCPTracker(remoteConn, statistic.DefaultManager, dialMetadata, rule, int64(peekLen), 0, true)
-	}
+	remoteConn = statistic.NewTCPTracker(remoteConn, statistic.DefaultManager, metadata, rule, int64(peekLen), 0, true)
 	defer func(remoteConn C.Conn) {
 		_ = remoteConn.Close()
 	}(remoteConn)
@@ -707,10 +639,7 @@ func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err
 	}
 }
 
-func logMetadata(metadata *C.Metadata, rule C.Rule, decidedMode TunnelMode, remoteConn C.Connection) {
-	if !log.Enabled(log.INFO) {
-		return
-	}
+func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
 	switch {
 	case metadata.SpecialProxy != "":
 		log.Infoln("[%s] %s --> %s using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
@@ -720,9 +649,9 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, decidedMode TunnelMode, remo
 		} else {
 			log.Infoln("[%s] %s --> %s match %s using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), rule.RuleType().String(), remoteConn.Chains().String())
 		}
-	case decidedMode == Global:
+	case mode == Global:
 		log.Infoln("[%s] %s --> %s using GLOBAL", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
-	case decidedMode == Direct:
+	case mode == Direct:
 		log.Infoln("[%s] %s --> %s using DIRECT", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
 	default:
 		log.Infoln("[%s] %s --> %s doesn't match any rule using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
@@ -745,20 +674,8 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 					continue
 				}
 
-				// set target for Smart gorup nodes selected
-				if smartRuleType(rule.RuleType()) {
-					if rule.RuleType() != C.GEOIP || !countryCodeRegex.MatchString(rule.Payload()) {
-						metadata.SmartTarget = fmt.Sprintf("%s [%s]", rule.RuleType().String(), rule.Payload())
-					}
-				}
-
-				smart := false
-
 				// parse multi-layer nesting
 				for adapter := adapter; adapter != nil; adapter = adapter.Unwrap(metadata, false) {
-					if adapter.Type() == C.Smart {
-						smart = true
-					}
 					if adapter.Type() == C.Pass {
 						log.Debugln("%s match Pass rule", adapter.Name())
 						continue GetRules
@@ -769,12 +686,6 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 						rematchRule = rule
 						break GetRules
 					}
-				}
-
-				if !smart {
-					metadata.SmartTarget = ""
-				} else {
-					metadata.SmartBlock = "normal"
 				}
 
 				if metadata.NetWork == C.UDP && !adapter.SupportUDP() {
@@ -816,7 +727,7 @@ func getRules(metadata *C.Metadata) []C.Rule {
 	}
 }
 
-func ShouldStopRetry(err error) bool {
+func shouldStopRetry(err error) bool {
 	if errors.Is(err, resolver.ErrIPNotFound) {
 		return true
 	}
@@ -840,7 +751,7 @@ func retry[T any](ctx context.Context, ft func(context.Context) (T, error), fe f
 			if fe != nil {
 				fe(err)
 			}
-			if ShouldStopRetry(err) {
+			if shouldStopRetry(err) {
 				return
 			}
 			if s.Wait(ctx) == nil {
@@ -853,8 +764,4 @@ func retry[T any](ctx context.Context, ft func(context.Context) (T, error), fe f
 		}
 	}
 	return
-}
-
-func smartRuleType(rt C.RuleType) bool {
-	return C.SmartRuleTypes[rt]
 }
