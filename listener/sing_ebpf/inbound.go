@@ -61,6 +61,13 @@ type Inbound struct {
 	// why it does not ride on the UDP janitor or the interface-update loop.
 	datapathReportCancel context.CancelFunc
 	datapathReportDone   chan struct{}
+	datapathReporter     *datapathReporter
+
+	// datapathActivity counts the connections and packets the data planes
+	// have handed to this inbound. The datapath reporter's idle gate reads
+	// it to skip its kernel map reads on ticks where nothing traversed the
+	// datapath at all; see runDatapathReportsGated in datapath_report.go.
+	datapathActivity atomic.Uint64
 
 	localDNSMode        string
 	sharedDNSMode       string

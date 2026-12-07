@@ -51,6 +51,12 @@ type Proxy struct {
 	alive   atomic.Bool
 	history *queue.Queue[C.DelayHistory]
 	extra   xsync.Map[string, *internalProxyState]
+	// lastUsed is the last time real traffic was dialed through this
+	// proxy. Health-check probes deliberately do not update it (URLTest
+	// dials the wrapped adapter directly), so it can stand for "the user
+	// actually uses this node" -- the provider health check reads it via
+	// LastUsedAt to order its probe queue and to reset failure backoff.
+	lastUsed atomic.Int64
 }
 
 // Adapter implements C.Proxy
@@ -70,13 +76,29 @@ func (p *Proxy) AliveForTestUrl(url string) bool {
 // DialContext implements C.ProxyAdapter
 func (p *Proxy) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	conn, err := p.ProxyAdapter.DialContext(ctx, metadata)
+	if err == nil {
+		p.lastUsed.Store(time.Now().UnixNano())
+	}
 	return conn, err
 }
 
 // ListenPacketContext implements C.ProxyAdapter
 func (p *Proxy) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
 	pc, err := p.ProxyAdapter.ListenPacketContext(ctx, metadata)
+	if err == nil {
+		p.lastUsed.Store(time.Now().UnixNano())
+	}
 	return pc, err
+}
+
+// LastUsedAt returns when real traffic last dialed through this proxy,
+// or the zero time if none has. Health-check probes do not count.
+func (p *Proxy) LastUsedAt() time.Time {
+	ns := p.lastUsed.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 // DelayHistory implements C.Proxy
@@ -222,7 +244,9 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	}
 
 	start := time.Now()
-	instance, err := p.DialContext(ctx, &addr)
+	// Dial the wrapped adapter directly: a probe is not real traffic and
+	// must not refresh the proxy's LastUsedAt timestamp.
+	instance, err := p.ProxyAdapter.DialContext(ctx, &addr)
 	if err != nil {
 		return
 	}

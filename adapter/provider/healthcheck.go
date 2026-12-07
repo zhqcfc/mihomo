@@ -65,6 +65,7 @@ type HealthCheck struct {
 	wake           chan struct{}
 	trigger        chan struct{}
 	automaticDone  chan uint64
+	tracker        *probeTracker
 	startMu        sync.Mutex
 	started        bool
 	closeOnce      sync.Once
@@ -386,16 +387,22 @@ func (hc *HealthCheck) check() {
 	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
 		id := utils.NewUUIDV4().String()
 		log.Debugln("Start New Health Checking {%s}", id)
+		round := hc.tracker.beginRound()
+		names := make(map[string]struct{}, len(proxies))
+		for _, proxy := range proxies {
+			names[proxy.Name()] = struct{}{}
+		}
+		hc.tracker.prune(names)
 		b := new(errgroup.Group)
 		b.SetLimit(10)
 
 		// execute default health check
 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
-		hc.execute(b, proxies, hc.url, id, option)
+		hc.execute(b, proxies, hc.url, id, option, round)
 
 		// execute extra health check
 		for _, task := range tasks {
-			hc.execute(b, proxies, task.url, id, task.option)
+			hc.execute(b, proxies, task.url, id, task.option, round)
 		}
 		_ = b.Wait()
 		log.Debugln("Finish A Health Checking {%s}", id)
@@ -417,7 +424,7 @@ func (hc *HealthCheck) snapshotTasks() ([]C.Proxy, []healthCheckTask) {
 	return hc.proxies, hc.extraTasks
 }
 
-func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid string, option *extraOption) {
+func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid string, option *extraOption, round uint64) {
 	url = strings.TrimSpace(url)
 	if len(url) == 0 {
 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
@@ -433,6 +440,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid st
 		filterReg = option.compiledFilter()
 	}
 
+	filtered := make([]C.Proxy, 0, len(proxies))
 	for _, proxy := range proxies {
 		// skip proxies that do not require health check
 		if filterReg != nil {
@@ -440,14 +448,24 @@ func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid st
 				continue
 			}
 		}
+		filtered = append(filtered, proxy)
+	}
 
+	// Probe in usefulness order and skip proxies whose failure backoff has
+	// not yet expired; see healthcheck_schedule.go.
+	for _, proxy := range orderProbeCandidates(filtered, url, hc.tracker) {
+		if !hc.tracker.due(url, proxy, round) {
+			continue
+		}
 		p := proxy
 		b.Go(func() error {
 			ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
 			defer cancel()
 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
 			_, _ = p.URLTest(ctx, url, expectedStatus)
-			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
+			alive := p.AliveForTestUrl(url)
+			hc.tracker.record(url, p.Name(), round, alive)
+			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, alive, p.LastDelayForTestUrl(url), uid)
 			return nil
 		})
 	}
@@ -527,6 +545,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, 
 		expectedStatus: append(utils.IntRanges[uint16](nil), expectedStatus...),
 		singleDo:       singledo.NewSingle[struct{}](time.Second),
 		coalesceWindow: time.Second,
+		tracker:        newProbeTracker(),
 		wake:           make(chan struct{}, 1),
 		trigger:        make(chan struct{}, 1),
 		automaticDone:  make(chan uint64, 1),

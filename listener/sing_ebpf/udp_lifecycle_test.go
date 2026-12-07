@@ -159,3 +159,29 @@ type holdingUDPTunnel struct {
 }
 
 func (h *holdingUDPTunnel) HandleUDPPacket(p C.UDPPacket, _ *C.Metadata) { h.packet = p }
+
+// TestUDPJanitorSkipsScanWhenNoSessions covers the janitor's empty-table
+// skip: with no UDP sessions in either table a round must not start a scan
+// at all, and the first session to appear afterwards is scanned and
+// expired exactly as before.
+func TestUDPJanitorSkipsScanWhenNoSessions(t *testing.T) {
+	i := &Inbound{sharedRewrite: &sharedRewrite{}}
+	i.udpTimeout.Store(int64(time.Minute))
+
+	var round udpSweepRound
+	if pending := i.expireUDP(2, &round); pending {
+		t.Fatal("empty janitor round reported pending work")
+	}
+	if round.started {
+		t.Fatal("empty janitor round started a scan")
+	}
+
+	client := netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), 1234)
+	i.udpClientTable.loadOrCreate(client).activity.last.Store(1)
+	if pending := i.expireUDP(2, &round); pending {
+		t.Fatal("single expired client left the round pending")
+	}
+	if !i.udpClientTable.empty() {
+		t.Fatal("expired client was not removed once a session existed")
+	}
+}

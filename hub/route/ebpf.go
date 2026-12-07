@@ -26,4 +26,11 @@ func addEBPFRoutes(r chi.Router) {
 	r.Get("/ebpf/summary", func(writer http.ResponseWriter, request *http.Request) {
 		render.JSON(writer, request, map[string]any{"inbounds": sing_ebpf.DiagnosticsSummary()})
 	})
+	// /ebpf/health serves the degradation snapshots the datapath
+	// reporter and the interface update loop already maintain. It reads
+	// no kernel state, so it does not take the inspection lock /ebpf
+	// needs and can be polled cheaply.
+	r.Get("/ebpf/health", func(writer http.ResponseWriter, request *http.Request) {
+		render.JSON(writer, request, map[string]any{"inbounds": sing_ebpf.DatapathHealthSnapshots()})
+	})
 }

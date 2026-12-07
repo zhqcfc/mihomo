@@ -291,7 +291,15 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 					}
 					pc, err = lc.ListenPacket(ctx, network, address)
 				} else {
-					pc, err = outbound.dialer.ListenPacket(ctx, network, address, netip.AddrPort{})
+					// Pass a valid rAddrPort (upstream #3535): an empty
+					// AddrPort makes the dialer reject the listen.
+					var rAddrPort netip.AddrPort
+					if strings.HasSuffix(network, "6") {
+						rAddrPort = netip.AddrPortFrom(netip.IPv6Unspecified(), 0)
+					} else {
+						rAddrPort = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+					}
+					pc, err = outbound.dialer.ListenPacket(ctx, network, address, rAddrPort)
 				}
 				log.Debugln("[Tailscale](%s) SystemPacketListener: finish listen %s %s, err: %v", option.Name, network, address, err)
 				return pc, err

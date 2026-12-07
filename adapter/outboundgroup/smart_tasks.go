@@ -4,6 +4,7 @@ import (
 	"context"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/component/power"
@@ -491,12 +492,36 @@ func (r *smartGlobalTaskRegistry) release(s *Smart, run *smartGlobalTaskRun) {
 
 var globalSmartTasks smartGlobalTaskRegistry
 
+// idleGatedTask wraps one of a group's maintenance tasks with the
+// traffic-recency gate checkHostStatus already uses (see
+// trafficRecentlyActive): while the group has carried no traffic for
+// hostRecoveryActiveWindow, the wrapped tasks only recompute over the
+// connection statistics that traffic produces, so a run can only
+// reproduce the previous run's result and is skipped. The first
+// scheduled run always executes, so a fresh group still populates its
+// caches before any traffic arrives; and the dial path recomputes
+// weights synchronously on a cache miss, so a skipped refresh can
+// never leave the group without rankings. Blocked-node recovery is
+// deliberately not gated: it works off persisted state and is what
+// returns nodes to service.
+func (s *Smart) idleGatedTask(name string, run func()) func() {
+	var ranOnce atomic.Bool
+	return func() {
+		if ranOnce.Load() && !s.trafficRecentlyActive(time.Now()) {
+			log.Debugln("[Smart] Group [%s] %s skipped: no traffic within %s", s.Name(), name, hostRecoveryActiveWindow)
+			return
+		}
+		ranOnce.Store(true)
+		run()
+	}
+}
+
 func (s *Smart) startGroupTasks() {
 	tasks := []smartScheduledTask{
 		{10 * time.Minute, cleanupInterval, "Group orphaned nodes clean up", s.cleanupOrphanedNodeCache, true},
-		{5 * time.Minute, prefetchInterval, "Group targets prefetch", s.runPrefetch, false},
-		{5 * time.Minute, checkInterval, "Group nodes stable check", s.checkNodesStable, false},
-		{5 * time.Minute, rankingInterval, "Group nodes ranking", s.updateNodeRanking, false},
+		{5 * time.Minute, prefetchInterval, "Group targets prefetch", s.idleGatedTask("targets prefetch", s.runPrefetch), false},
+		{5 * time.Minute, checkInterval, "Group nodes stable check", s.idleGatedTask("nodes stable check", s.checkNodesStable), false},
+		{5 * time.Minute, rankingInterval, "Group nodes ranking", s.idleGatedTask("nodes ranking", s.updateNodeRanking), false},
 		{5 * time.Minute, recoveryCheckInterval, "Group nodes recovery check", s.checkBlockedNodes, false},
 		{15 * time.Minute, hostStatusCheckInterval, "Group host status check", s.checkHostStatus, false},
 		{time.Minute, prefetchInterval, "Group hostFailLimit refresh", s.applyHostFailLimit, false},

@@ -28,11 +28,17 @@ const (
 	sharedFlowPressureSweepInterval = 15 * time.Second
 	sharedFlowScanContinueInterval  = time.Second
 	sharedFlowSweepInterval         = 5 * time.Minute
-	sharedFlowPressureEnterPercent  = 70
-	sharedFlowPressureExitPercent   = 50
-	sharedFlowPressureExitRounds    = 3
-	sharedFlowFallbackScanBudget    = 1024
-	sharedFlowReleaseFlushBudget    = 4096
+	// sharedFlowIdleBackstop bounds how long the janitor may go without
+	// a real sweep while the flow map reads empty: timer ticks inside
+	// the window skip the scan, the first tick at or past it sweeps
+	// regardless, so an empty reading that is wrong (or a backend that
+	// under-reports) cannot suppress sweeping indefinitely.
+	sharedFlowIdleBackstop         = 30 * time.Minute
+	sharedFlowPressureEnterPercent = 70
+	sharedFlowPressureExitPercent  = 50
+	sharedFlowPressureExitRounds   = 3
+	sharedFlowFallbackScanBudget   = 1024
+	sharedFlowReleaseFlushBudget   = 4096
 )
 
 type sharedRewrite struct {
@@ -375,13 +381,16 @@ func runSharedFlowJanitor(ctx context.Context, backend sharedFlowJanitorBackend,
 		sweepTimerChannel = sweepTimer.C
 	}
 	defer sweepTimer.Stop()
+	lastSweep := time.Now()
 	for {
 		sweepRequested := false
+		fromSweepTimer := false
 		select {
 		case <-ctx.Done():
 			return
 		case <-sweepTimerChannel:
 			sweepRequested = true
+			fromSweepTimer = true
 		case <-pressureTimerChannel:
 			sweepRequested = true
 		case <-backend.TCPFlowWake():
@@ -417,6 +426,21 @@ func runSharedFlowJanitor(ctx context.Context, backend sharedFlowJanitorBackend,
 			resetPressureTimer(false)
 			continue
 		}
+		// Idle skip: on a plain sweep-timer tick, an empty flow map with
+		// no release pending has nothing to scan, so the sweep is
+		// skipped until the backstop since the last real sweep expires.
+		// Wake- and pressure-driven sweeps never skip: they exist
+		// because something just changed.
+		if fromSweepTimer && !pressure && !scanInProgress && now.Sub(lastSweep) < sharedFlowIdleBackstop {
+			if usage := backend.KnownFlowUsage(); usage.Capacity > 0 && usage.Entries == 0 {
+				if _, pending := backend.NextTCPFlowReleaseDelay(now); !pending {
+					resetSweepTimer()
+					resetPressureTimer(false)
+					continue
+				}
+			}
+		}
+		lastSweep = now
 		reservationPressure := false
 		reservationFailures, failureErr := backend.TokenReservationFailures()
 		if failureErr != nil {

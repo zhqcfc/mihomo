@@ -587,6 +587,125 @@ func (s *Store) GetBestProxyForTarget(group, config, target string, isUDP bool) 
 	return s.bestProxyForTargetFrom(allStatsMap, group, config, target, isUDP)
 }
 
+// --- Cross-group prior seeding (round-4 candidate 5) ---
+//
+// Selection stats are keyed per (group, target, node), but the shipped
+// configs carry ~55 smart groups over one node pool and real traffic
+// drives only a few of them per target. The rest never accumulate the
+// DefaultMinSampleCount samples a stored weight requires, so their
+// selections fall back to delay order forever -- even though a sibling
+// group may know exactly which of the shared nodes is lossy for this
+// target. bestProxyForTargetFrom therefore blends a discounted
+// cross-group prior into cold local evidence:
+//
+//	effective samples = local samples + priorEff
+//	priorEff          = discount * prior samples * (1 - local/washout)
+//	blended weight    = (local*w*localS + priorW*priorEff) / effective
+//
+// The taper washes the prior out as local evidence grows; at
+// smartPriorWashoutSamples of local samples the selection is purely
+// local again. A node with no local record at all becomes eligible only
+// when the discounted prior alone clears DefaultMinSampleCount, so
+// cross-group evidence must be substantial (at the 0.25 discount, 8+
+// samples elsewhere) before it can seed a group. The prior aggregate is
+// cached per (config, target, weight type) for smartPriorCacheTTL: it
+// is a ranking hint, not live state, and the scan behind it walks every
+// group's records for the target.
+var (
+	smartPriorDiscount       = 0.25
+	smartPriorWashoutSamples = 8.0
+	smartPriorCacheTTL       = 60 * time.Second
+)
+
+type smartPriorEntry struct {
+	weight  float64 // sample-weighted mean of the decayed stored weights
+	samples float64 // total samples behind them (records with a weight only)
+}
+
+type smartPriorCacheEntry struct {
+	expires time.Time
+	priors  map[string]smartPriorEntry
+}
+
+var smartPriorCache = struct {
+	sync.Mutex
+	entries map[string]smartPriorCacheEntry
+}{entries: make(map[string]smartPriorCacheEntry)}
+
+// blendSmartWeight merges one node's local evidence with its cross-group
+// prior. eligible mirrors the ranking's standing rule -- a positive
+// local weight always ranks -- and additionally admits a node whose
+// effective (local + discounted prior) samples clear
+// DefaultMinSampleCount with a positive blended weight.
+func blendSmartWeight(localWeight float64, localSamples int64, priorWeight, priorSamples float64) (float64, bool) {
+	if float64(localSamples) >= smartPriorWashoutSamples {
+		return localWeight, localWeight > 0
+	}
+	sLocal := float64(localSamples)
+	priorEff := smartPriorDiscount * priorSamples * (1 - sLocal/smartPriorWashoutSamples)
+	if priorEff <= 0 {
+		return localWeight, localWeight > 0
+	}
+	effective := sLocal + priorEff
+	blended := (localWeight*sLocal + priorWeight*priorEff) / effective
+	eligible := localWeight > 0 || (effective >= float64(DefaultMinSampleCount) && blended > 0)
+	return blended, eligible
+}
+
+// smartPriors returns the cross-group aggregate for one target: for each
+// node, the sample-weighted mean decayed weight and the total samples,
+// over the records of every group in the config. Callers subtract the
+// local group's own contribution, which they already hold.
+func (s *Store) smartPriors(config, target, weightType string, now int64) map[string]smartPriorEntry {
+	key := config + "\x00" + target + "\x00" + weightType
+	smartPriorCache.Lock()
+	if entry, ok := smartPriorCache.entries[key]; ok && time.Now().Before(entry.expires) {
+		priors := entry.priors
+		smartPriorCache.Unlock()
+		return priors
+	}
+	smartPriorCache.Unlock()
+
+	priors := make(map[string]smartPriorEntry)
+	if groups, err := s.GetAllGroupsForConfig(config); err == nil {
+		type accumulator struct{ weightedSum, samples float64 }
+		accumulated := make(map[string]*accumulator)
+		for _, group := range groups {
+			statsMap, err := s.GetStatsForTarget(group, config, target, "")
+			if err != nil {
+				continue
+			}
+			for nodeName, data := range statsMap {
+				var record StatsRecord
+				if json.Unmarshal(data, &record) != nil || record.Weights == nil {
+					continue
+				}
+				weight := record.Weights[weightType]
+				samples := float64(record.Success + record.Failure)
+				if weight <= 0 || samples <= 0 {
+					continue
+				}
+				decayed := weight * GetTimeDecayWithCache(record.LastUsed, now, 0.4)
+				acc := accumulated[nodeName]
+				if acc == nil {
+					acc = &accumulator{}
+					accumulated[nodeName] = acc
+				}
+				acc.weightedSum += decayed * samples
+				acc.samples += samples
+			}
+		}
+		for nodeName, acc := range accumulated {
+			priors[nodeName] = smartPriorEntry{weight: acc.weightedSum / acc.samples, samples: acc.samples}
+		}
+	}
+
+	smartPriorCache.Lock()
+	smartPriorCache.entries[key] = smartPriorCacheEntry{expires: time.Now().Add(smartPriorCacheTTL), priors: priors}
+	smartPriorCache.Unlock()
+	return priors
+}
+
 func (s *Store) bestProxyForTargetFrom(allStatsMap map[string]map[string][]byte, group, config, target string, isUDP bool) ([]string, []float64, error) {
 	now := time.Now().Unix()
 	minDecay := 0.4
@@ -600,13 +719,17 @@ func (s *Store) bestProxyForTargetFrom(allStatsMap map[string]map[string][]byte,
 		weightType = WeightTypeUDP
 	}
 
-	nodesWithWeight := make(map[string]float64)
-
 	stats := allStatsMap[target]
 	if len(stats) == 0 {
 		stats, _ = s.GetStatsForTarget(group, config, target, "")
 	}
 
+	type nodeEvidence struct {
+		weight  float64 // local decayed stored weight, 0 when none
+		samples int64
+	}
+	locals := make(map[string]nodeEvidence, len(stats))
+	anyCold := len(stats) == 0
 	for nodeName, data := range stats {
 		var record StatsRecord
 		if json.Unmarshal(data, &record) != nil {
@@ -616,9 +739,54 @@ func (s *Store) bestProxyForTargetFrom(allStatsMap map[string]map[string][]byte,
 		if record.Weights != nil {
 			weight = record.Weights[weightType]
 		}
+		samples := record.Success + record.Failure
 		if weight > 0 {
-			timeDecay := getTimeDecay(record.LastUsed)
-			nodesWithWeight[nodeName] = weight * timeDecay
+			weight *= getTimeDecay(record.LastUsed)
+		}
+		locals[nodeName] = nodeEvidence{weight: weight, samples: samples}
+		if float64(samples) < smartPriorWashoutSamples {
+			anyCold = true
+		}
+	}
+
+	// The prior is only consulted when some node is cold or the group
+	// has no local evidence for the target at all; a fully warm group
+	// ranks exactly as it did before prior seeding existed.
+	var priors map[string]smartPriorEntry
+	if anyCold {
+		priors = s.smartPriors(config, target, weightType, now)
+	}
+
+	nodesWithWeight := make(map[string]float64)
+	candidates := make(map[string]struct{}, len(locals)+len(priors))
+	for nodeName := range locals {
+		candidates[nodeName] = struct{}{}
+	}
+	for nodeName := range priors {
+		candidates[nodeName] = struct{}{}
+	}
+	for nodeName := range candidates {
+		local := locals[nodeName]
+		var priorWeight, priorSamples float64
+		if aggregate, ok := priors[nodeName]; ok {
+			// The cached aggregate covers every group including this
+			// one; remove this group's own contribution so the prior
+			// is purely cross-group. The aggregate was built with the
+			// decay of its build time, so the remainder can go slightly
+			// negative under clock movement -- clamp it: a prior is
+			// evidence, and negative evidence is none.
+			priorSamples = aggregate.samples - float64(local.samples)
+			if priorSamples > 0 {
+				priorWeight = (aggregate.weight*aggregate.samples - local.weight*float64(local.samples)) / priorSamples
+				if priorWeight < 0 {
+					priorWeight = 0
+				}
+			} else {
+				priorSamples = 0
+			}
+		}
+		if blended, eligible := blendSmartWeight(local.weight, local.samples, priorWeight, priorSamples); eligible && blended > 0 {
+			nodesWithWeight[nodeName] = blended
 		}
 	}
 

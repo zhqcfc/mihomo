@@ -11,6 +11,7 @@ import (
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/memory"
+	"github.com/metacubex/mihomo/component/power"
 )
 
 var DefaultManager *Manager
@@ -26,8 +27,10 @@ func init() {
 		pid:           int32(os.Getpid()),
 		trafficWake:   make(chan struct{}, 1),
 	}
+	DefaultManager.lastTraffic.Store(time.Now().UnixNano())
 
 	go DefaultManager.handle(context.Background(), time.Second)
+	go DefaultManager.watchNetworkIdle(context.Background())
 }
 
 type Manager struct {
@@ -45,6 +48,9 @@ type Manager struct {
 	memoryUpdated time.Time
 	trafficActive atomic.Bool
 	trafficWake   chan struct{}
+	// lastTraffic is the last time the handle loop saw bytes move, in
+	// Unix nanoseconds. It backs the network-idle report below.
+	lastTraffic atomic.Int64
 
 	// uploadWait is closed by the next upload once UploadSignal armed it.
 	// uploadArmed lets the write path skip the lock while nobody waits.
@@ -232,6 +238,7 @@ func (m *Manager) handle(ctx context.Context, interval time.Duration) {
 			m.uploadBlip.Store(up)
 			m.downloadBlip.Store(down)
 			if up != 0 || down != 0 {
+				m.lastTraffic.Store(time.Now().UnixNano())
 				timer.Reset(interval)
 				continue
 			}
@@ -242,6 +249,50 @@ func (m *Manager) handle(ctx context.Context, interval time.Duration) {
 			if m.uploadTemp.Load() != 0 || m.downloadTemp.Load() != 0 {
 				m.wakeTraffic()
 			}
+		}
+	}
+}
+
+// networkIdleThreshold is how long the core must see neither a tracked
+// connection nor a moved byte before it reports itself idle to
+// component/power. It is deliberately conservative: the report pauses
+// optional maintenance (health checks, smart tasks, fetchers) through
+// BackgroundState, which trades the freshness that work maintains for
+// battery during long screen-off stretches, so it must only fire when
+// the device has genuinely been quiet for a while. A var so tests can
+// shrink it.
+var networkIdleThreshold = 30 * time.Minute
+
+// networkIdleCheckInterval paces the idle evaluation. The check is two
+// atomic reads and a map size, so a minute is already generous; while
+// the device is suspended the timer simply does not fire.
+const networkIdleCheckInterval = time.Minute
+
+// networkIdle reports whether the core is idle right now: no tracked
+// connections, and no bytes moved for at least networkIdleThreshold.
+// Traffic itself is never affected by the report — only maintenance
+// that already obeys BackgroundState pauses, and the first new
+// connection's bytes clear the report at the next check, resuming that
+// maintenance with power.WaitUntil's usual settle delay.
+func (m *Manager) networkIdle(now time.Time) bool {
+	if m.connections.Size() != 0 {
+		return false
+	}
+	last := m.lastTraffic.Load()
+	return last != 0 && now.Sub(time.Unix(0, last)) >= networkIdleThreshold
+}
+
+func (m *Manager) watchNetworkIdle(ctx context.Context) {
+	source := power.NewIdleSource()
+	defer func() { _ = source.Close() }()
+	ticker := time.NewTicker(networkIdleCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			source.SetIdle(m.networkIdle(now))
 		}
 	}
 }

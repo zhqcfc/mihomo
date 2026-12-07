@@ -54,6 +54,12 @@ type TrackerInfo struct {
 	// has. Kept out of the API: they exist for AwaitingReply.
 	LastUpload   atomic.Int64 `json:"-"`
 	LastDownload atomic.Int64 `json:"-"`
+
+	// ClosedBySwitch marks a connection the switch-follow helper closed
+	// because the group it entered through changed its selection. The close
+	// is deliberate, so reportStall must not read it as a relay failure and
+	// penalise the member the selection moved away from.
+	ClosedBySwitch atomic.Bool `json:"-"`
 }
 
 // AwaitingReply reports whether the last payload on the connection went out and
@@ -223,6 +229,12 @@ func (tt *tcpTracker) Close() error {
 // adds penaltyPerEvent to ranking latency, and component/health decays it, so a
 // node has to stall repeatedly before the penalty changes which node wins.
 func (tt *tcpTracker) reportStall() {
+	if tt.ClosedBySwitch.Load() {
+		// Closed by switch-follow because the group's selection moved on.
+		// The old member did not black-hole this connection; the user (or an
+		// automatic group) simply stopped choosing it.
+		return
+	}
 	if len(tt.Chain) == 0 {
 		return
 	}

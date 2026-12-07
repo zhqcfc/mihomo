@@ -566,7 +566,7 @@ func TestFilterProxiesPutsSuspectedBehindUnrankedCandidates(t *testing.T) {
 		testUrl:    testUrl,
 		configName: "test",
 	}
-	selected, _ := s.filterProxies(request("user", "example.test"), "*.example.test", names, weights, all, 10, false)
+	selected, _, _ := s.filterProxies(request("user", "example.test"), "*.example.test", names, weights, all, 10, false)
 	if len(selected) != 3 {
 		t.Fatalf("selected %d candidates, want 2 healthy alternatives and 1 half-open fallback", len(selected))
 	}
@@ -609,7 +609,7 @@ func TestFilterProxiesDefersCachedSuspectedNodes(t *testing.T) {
 		testUrl:    testUrl,
 		configName: "test",
 	}
-	selected, _ := group.filterProxies(request("user", "onejav.com"), target,
+	selected, _, _ := group.filterProxies(request("user", "onejav.com"), target,
 		[]string{"jp-suspected", "hk-cached"}, nil, all, 3, false)
 	if len(selected) != 1 || selected[0].Name() != "hk-cached" {
 		t.Fatalf("cached selection should keep only its healthy entry, got %v", selected)
@@ -648,7 +648,7 @@ func TestFilterProxiesFailsOpenWhenAllCandidatesSuspected(t *testing.T) {
 		testUrl:    testUrl,
 		configName: "test",
 	}
-	selected, _ := group.filterProxies(request("user", "onejav.com"), "*.onejav.com", []string{"jp-01", "jp-02"}, []float64{1, 1}, proxies, 2, false)
+	selected, _, _ := group.filterProxies(request("user", "onejav.com"), "*.onejav.com", []string{"jp-01", "jp-02"}, []float64{1, 1}, proxies, 2, false)
 	if len(selected) != 1 || selected[0].Name() != "jp-01" {
 		t.Fatalf("all-suspected target should allow only one half-open node, got %v", selected)
 	}

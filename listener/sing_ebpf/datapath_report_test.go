@@ -6,6 +6,7 @@ import (
 	"context"
 	ECommon "github.com/metacubex/mihomo/common/ebpf"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -484,5 +485,63 @@ func TestDatapathStatReadingsLabelEachTCCounterAsItself(t *testing.T) {
 	}
 	if len(readings) != 7 {
 		t.Fatalf("got %d TC readings, want 7", len(readings))
+	}
+}
+
+// countingDatapathStatSource counts how many times the reporter actually
+// read its source — the kernel map reads the idle gate exists to skip.
+type countingDatapathStatSource struct {
+	reads atomic.Int32
+}
+
+func (s *countingDatapathStatSource) readDatapathStats() []datapathStatReading {
+	s.reads.Add(1)
+	return nil
+}
+
+// TestDatapathReportGateSkipsIdleTicks covers the report loop's idle gate:
+// with no datapath activity, cycles are skipped but not forever (one cycle
+// still runs per datapathReportMaxSkippedTicks+1 ticks, so a degradation
+// whose packets never reach userspace cannot be suppressed indefinitely),
+// and once activity moves again every tick reads.
+func TestDatapathReportGateSkipsIdleTicks(t *testing.T) {
+	run := func(activity func() uint64) (*countingDatapathStatSource, func()) {
+		source := &countingDatapathStatSource{}
+		reporter := newDatapathReporter(source, func(datapathReportLevel, string) {})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runDatapathReportsGated(ctx, time.Millisecond, reporter, activity)
+		}()
+		return source, func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("gated reporter loop did not stop on cancel")
+			}
+		}
+	}
+
+	// Idle: the activity value never changes. Over ~120 ticks the ungated
+	// loop would read ~120 times; the gate must hold it to roughly one read
+	// per datapathReportMaxSkippedTicks+1 ticks. The bound is generous —
+	// scheduling on a loaded machine only ever reduces the tick count.
+	idle, stopIdle := run(func() uint64 { return 1 })
+	time.Sleep(120 * time.Millisecond)
+	stopIdle()
+	if reads := idle.reads.Load(); reads == 0 || reads > 25 {
+		t.Fatalf("idle gate read the source %d times in ~120 ticks, want between 1 and 25", reads)
+	}
+
+	// Active: the activity value changes on every call, so no tick may be
+	// skipped and reads track ticks.
+	var counter atomic.Uint64
+	active, stopActive := run(func() uint64 { return counter.Add(1) })
+	time.Sleep(80 * time.Millisecond)
+	stopActive()
+	if reads := active.reads.Load(); reads < 15 {
+		t.Fatalf("active gate read the source %d times in ~80 ticks, want at least 15", reads)
 	}
 }
