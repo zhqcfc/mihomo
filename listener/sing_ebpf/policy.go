@@ -84,7 +84,7 @@ func (i *Inbound) updateBypassRuleSet(ruleProvider P.RuleProvider) {
 		// sticks until a restart. Hand it to the interface-update scheduler,
 		// which owns the backoff, and wake it now -- setting the flag alone
 		// would leave the first retry waiting on a netlink event or the drift
-		// check (tcDriftCheckInterval, ten minutes) instead of the seconds
+		// check (tcDriftCheckInterval, thirty minutes) instead of the seconds
 		// every other TC failure gets.
 		i.bypassRuleSetNeedsRetry = true
 		i.notifyTCInterfaceUpdate()

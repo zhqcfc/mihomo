@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	ECommon "github.com/metacubex/mihomo/common/ebpf"
@@ -170,20 +171,106 @@ type datapathReporter struct {
 	source   datapathStatSource
 	emit     func(level datapathReportLevel, message string)
 	baseline [datapathStatCount]uint64
+
+	// snapshot is the API-visible record of the cycles that ran, written
+	// under snapshotMu by the reporter goroutine and read by
+	// DatapathHealthSnapshots on request. It records every cycle, not
+	// only the ones that emitted a line: a consumer asking "is the
+	// datapath healthy" needs the time of the last clean cycle just as
+	// much as the last degradation.
+	snapshotMu sync.Mutex
+	snapshot   DatapathHealthSnapshot
+}
+
+// DatapathCounterSnapshot is one degradation counter as of the last
+// reporter cycle: how much it moved in that cycle's window and its
+// lifetime total at that point.
+type DatapathCounterSnapshot struct {
+	Name  string `json:"name"`
+	Delta uint64 `json:"delta"`
+	Total uint64 `json:"total"`
+}
+
+// DatapathHealthSnapshot is the reporter's state, served read-only via
+// the controller's /ebpf/health route. LastLevel is "none" before the
+// first cycle runs, "ok" when the last cycle found nothing moving, and
+// otherwise the severity of the line that cycle emitted.
+type DatapathHealthSnapshot struct {
+	LastCycleAt   time.Time                 `json:"last_cycle_at"`
+	WindowSeconds float64                   `json:"window_seconds"`
+	LastLevel     string                    `json:"last_level"`
+	Emitted       map[string]uint64         `json:"emitted"`
+	Counters      []DatapathCounterSnapshot `json:"counters"`
+}
+
+func (l datapathReportLevel) snapshotName() string {
+	switch l {
+	case datapathReportWarn:
+		return "warn"
+	case datapathReportInfo:
+		return "info"
+	default:
+		return "debug"
+	}
 }
 
 func newDatapathReporter(source datapathStatSource, emit func(level datapathReportLevel, message string)) *datapathReporter {
-	return &datapathReporter{source: source, emit: emit}
+	return &datapathReporter{
+		source: source,
+		emit:   emit,
+		snapshot: DatapathHealthSnapshot{
+			LastLevel: "none",
+			Emitted:   map[string]uint64{},
+			Counters:  []DatapathCounterSnapshot{},
+		},
+	}
+}
+
+// Snapshot returns a copy of the reporter's current health record.
+func (r *datapathReporter) Snapshot() DatapathHealthSnapshot {
+	r.snapshotMu.Lock()
+	defer r.snapshotMu.Unlock()
+	snapshot := r.snapshot
+	snapshot.Emitted = make(map[string]uint64, len(r.snapshot.Emitted))
+	for level, count := range r.snapshot.Emitted {
+		snapshot.Emitted[level] = count
+	}
+	snapshot.Counters = append([]DatapathCounterSnapshot{}, r.snapshot.Counters...)
+	return snapshot
+}
+
+func (r *datapathReporter) recordSnapshot(window time.Duration, level datapathReportLevel, emitted bool, counters []DatapathCounterSnapshot) {
+	r.snapshotMu.Lock()
+	defer r.snapshotMu.Unlock()
+	r.snapshot.LastCycleAt = time.Now()
+	r.snapshot.WindowSeconds = window.Seconds()
+	if emitted {
+		r.snapshot.LastLevel = level.snapshotName()
+		r.snapshot.Emitted[level.snapshotName()]++
+	} else {
+		r.snapshot.LastLevel = "ok"
+	}
+	r.snapshot.Counters = counters
 }
 
 // report publishes one interval of datapath degradation, or nothing at all.
 // Only called from the single reporter goroutine, so the baselines need no
 // synchronisation of their own.
 func (r *datapathReporter) report() {
+	r.reportWindow(datapathReportInterval)
+}
+
+// reportWindow is report over a window other than one interval. The idle
+// gate in runDatapathReportsGated skips whole ticks, so the cycle that
+// finally runs diffs against a baseline several intervals old; the window
+// is passed through so the emitted line states the span its delta actually
+// covers instead of always claiming one interval.
+func (r *datapathReporter) reportWindow(window time.Duration) {
 	readings := r.source.readDatapathStats()
 	level := datapathReportDebug
 	moved := false
 	fields := make([]string, 0, len(readings))
+	counters := make([]DatapathCounterSnapshot, 0, len(readings))
 	for _, reading := range readings {
 		if reading.stat < 0 || reading.stat >= datapathStatCount {
 			continue
@@ -211,9 +298,11 @@ func (r *datapathReporter) report() {
 			// per-CPU sum lost a CPU. Either way this interval is not comparable
 			// with the baseline, and subtracting would underflow uint64 into a
 			// spectacular fake delta. Re-baselined above; report nothing.
+			counters = append(counters, DatapathCounterSnapshot{Name: descriptor.name, Total: reading.total})
 			continue
 		}
 		delta := reading.total - base
+		counters = append(counters, DatapathCounterSnapshot{Name: descriptor.name, Delta: delta, Total: reading.total})
 		if delta == 0 {
 			continue
 		}
@@ -231,10 +320,12 @@ func (r *datapathReporter) report() {
 		fields = append(fields, fmt.Sprintf("%s=%d (total %d)", descriptor.name, delta, reading.total))
 	}
 	if !moved {
+		r.recordSnapshot(window, datapathReportDebug, false, counters)
 		return
 	}
+	r.recordSnapshot(window, level, true, counters)
 	r.emit(level, fmt.Sprintf("%s; %s over the last %s",
-		datapathReportHeadline(level), strings.Join(fields, ", "), datapathReportInterval))
+		datapathReportHeadline(level), strings.Join(fields, ", "), window))
 }
 
 // datapathReportHeadline explains a line at the level it carries. A counter
@@ -367,21 +458,100 @@ func (i *Inbound) startDatapathReportLoop(source datapathStatSource, interval ti
 	i.datapathReportCancel = cancel
 	i.datapathReportDone = done
 	reporter := newDatapathReporter(source, logDatapathReport)
+	i.datapathReporter = reporter
 	go func() {
 		defer close(done)
-		runDatapathReports(ctx, interval, reporter)
+		runDatapathReportsGated(ctx, interval, reporter, i.datapathActivityCount)
 	}()
 }
 
+// noteDatapathActivity records one connection or packet a data plane handed
+// to this inbound. It is a single atomic add on paths that already take
+// locks and allocate, so it does not measurably change their cost; the
+// reporter loop below is its only reader.
+func (i *Inbound) noteDatapathActivity() {
+	i.datapathActivity.Add(1)
+}
+
+func (i *Inbound) datapathActivityCount() uint64 {
+	return i.datapathActivity.Load()
+}
+
+// noteDatapathActivity forwards to the owning inbound. A sharedRewrite is
+// always built with one in production, but tests construct bare values, so
+// the forward is nil-checked rather than assumed.
+func (s *sharedRewrite) noteDatapathActivity() {
+	if s.inbound != nil {
+		s.inbound.noteDatapathActivity()
+	}
+}
+
 func runDatapathReports(ctx context.Context, interval time.Duration, reporter *datapathReporter) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	runDatapathReportsGated(ctx, interval, reporter, nil)
+}
+
+// datapathReportMaxSkippedTicks bounds how many ticks the idle gate below
+// may skip in a row. A degradation whose packets never reach userspace —
+// sk_assign failing because the listener socket is missing is the standing
+// example — moves the kernel counters without moving the activity counter,
+// and must still surface, just more slowly: after this many skipped ticks
+// one cycle runs regardless, so the worst-case reporting delay is
+// (datapathReportMaxSkippedTicks+1) intervals instead of one.
+const datapathReportMaxSkippedTicks = 10
+
+// runDatapathReportsGated is runDatapathReports with an idle gate. When
+// activity is non-nil and reports no new datapath activity since the last
+// cycle that ran, the cycle is skipped without touching the kernel maps:
+// with nothing traversing the datapath the degradation counters cannot
+// move either, so the cycle would read three maps to learn nothing. The
+// counters are cumulative and the reporter diffs against its own baseline,
+// so a skipped cycle loses nothing — whatever does move is reported by the
+// next cycle that runs, with the window widened to cover the skipped
+// span. With activity nil the gate is off and every tick reports, exactly
+// as before. When traffic exists the behaviour is identical to the
+// ungated loop: activity changes every tick, so no tick is ever skipped.
+//
+// The gate's first form still woke every interval just to compare the
+// activity counter. This form is a timer, not a ticker: the first idle
+// comparison arms one long sleep straight to the forced-read bound
+// (datapathReportMaxSkippedTicks+1 intervals), and the cycle that sleep
+// ends runs regardless of what the counter then says, so the worst-case
+// reporting delay is unchanged. Activity that resumes during the long
+// sleep is picked up by that forced cycle, which restores the fast
+// cadence; only the report — operator visibility, not traffic — can be
+// delayed by it.
+func runDatapathReportsGated(ctx context.Context, interval time.Duration, reporter *datapathReporter, activity func() uint64) {
+	var lastActivity uint64
+	seenActivity := false
+	sinceRun := 0 // intervals elapsed since the last cycle that ran
+	backstop := false
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			reporter.report()
+		case <-timer.C:
+			if backstop {
+				sinceRun = datapathReportMaxSkippedTicks + 1
+			} else {
+				sinceRun++
+			}
+			if activity != nil && !backstop {
+				current := activity()
+				if seenActivity && current == lastActivity && sinceRun <= datapathReportMaxSkippedTicks {
+					backstop = true
+					timer.Reset(interval * time.Duration(datapathReportMaxSkippedTicks+1-sinceRun))
+					continue
+				}
+				seenActivity = true
+				lastActivity = current
+			}
+			window := interval * time.Duration(sinceRun)
+			sinceRun = 0
+			backstop = false
+			reporter.reportWindow(window)
+			timer.Reset(interval)
 		}
 	}
 }
@@ -392,7 +562,17 @@ func (i *Inbound) stopDatapathReporter() {
 		<-i.datapathReportDone
 		i.datapathReportCancel = nil
 		i.datapathReportDone = nil
+		i.datapathReporter = nil
 	}
+}
+
+// DatapathHealth returns the degradation reporter's latest snapshot, or
+// false when no reporter is running for this inbound.
+func (i *Inbound) DatapathHealth() (DatapathHealthSnapshot, bool) {
+	if i.datapathReporter == nil {
+		return DatapathHealthSnapshot{}, false
+	}
+	return i.datapathReporter.Snapshot(), true
 }
 
 // tcDatapathStatReadings pairs each TC counter with the identity it is reported

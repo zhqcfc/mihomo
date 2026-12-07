@@ -54,6 +54,7 @@ func addrPortOf(addr net.Addr) (netip.AddrPort, bool) {
 // It dispatches between the cgroup and TC data planes by the redirect address
 // the connection was steered into.
 func (i *Inbound) NewConnection(conn net.Conn) {
+	i.noteDatapathActivity()
 	localAddr, ok := addrPortOf(conn.LocalAddr())
 	if !ok {
 		_ = conn.Close()
@@ -147,6 +148,7 @@ func (i *Inbound) newTCConnection(backend *ECommon.TCBackend, conn net.Conn, des
 // must never wait on the network: a stall stops every UDP client of the
 // inbound at once.
 func (i *Inbound) NewPacket(data []byte, oob []byte, source netip.AddrPort) {
+	i.noteDatapathActivity()
 	i.lifecycleAccess.RLock()
 	defer i.lifecycleAccess.RUnlock()
 	// One pass over the control messages serves both data planes; the cgroup

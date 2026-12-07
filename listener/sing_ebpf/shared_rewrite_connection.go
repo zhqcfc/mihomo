@@ -19,6 +19,7 @@ import (
 )
 
 func (s *sharedRewrite) NewConnection(conn net.Conn) {
+	s.noteDatapathActivity()
 	backend := s.sharedBackendInstance()
 	if backend == nil {
 		_ = conn.Close()
@@ -94,6 +95,7 @@ func (c *sharedRewriteConn) WriterReplaceable() bool {
 }
 
 func (s *sharedRewrite) NewPacket(data []byte, oob []byte, source netip.AddrPort) {
+	s.noteDatapathActivity()
 	s.lifecycleAccess.RLock()
 	defer s.lifecycleAccess.RUnlock()
 	backend := s.sharedBackendInstance()

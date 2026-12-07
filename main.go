@@ -27,8 +27,6 @@ import (
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/rules/provider"
-
-	"go.uber.org/automaxprocs/maxprocs"
 )
 
 var (
@@ -96,7 +94,13 @@ func main() {
 		return nil, nil
 	}
 
-	_, _ = maxprocs.Set(maxprocs.Logger(func(string, ...any) {}))
+	// GOMAXPROCS is deliberately not set here. Since Go 1.25 the
+	// runtime defaults it container-aware and keeps it updated when
+	// CPU limits change; the automaxprocs call this replaces set it
+	// once at startup, which disabled both runtime behaviours. With
+	// no cgroup quota (the Box core's case) both land on NumCPU, so
+	// the removal changes nothing on today's device — it only stops
+	// opting out of the runtime's own tracking.
 
 	if len(os.Args) > 1 && os.Args[1] == "convert-ruleset" {
 		provider.ConvertMain(os.Args[2:])

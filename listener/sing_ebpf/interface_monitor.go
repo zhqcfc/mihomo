@@ -37,6 +37,110 @@ type tcInterfaceMonitor struct {
 	cancel                   context.CancelFunc
 	updates                  chan struct{}
 	done                     chan struct{}
+
+	// health is the API-visible record of the update loop's rounds and
+	// per-component recoveries, written by the loop goroutine through
+	// recordTCRound/recordTCRetrySchedule and read by
+	// DatapathHealthSnapshots. It has its own mutex: the monitor's
+	// access mutex guards lifecycle state on other goroutines and must
+	// not be taken per round.
+	health tcInterfaceHealthState
+}
+
+// tcComponentRecovery accumulates one component's recovery history: how
+// many rounds reported it recoverable, and how many times it settled
+// again after having been outstanding.
+type tcComponentRecovery struct {
+	recoverableRounds uint64
+	recoveries        uint64
+	outstanding       bool
+}
+
+type tcInterfaceHealthState struct {
+	mu          sync.Mutex
+	rounds      uint64
+	lastRoundAt time.Time
+	nextRetryAt time.Time
+	components  [tcRetryComponentCount]tcComponentRecovery
+}
+
+// TCComponentHealthSnapshot is one component's recovery counters.
+type TCComponentHealthSnapshot struct {
+	Component         string `json:"component"`
+	RecoverableRounds uint64 `json:"recoverable_rounds"`
+	Recoveries        uint64 `json:"recoveries"`
+	Outstanding       bool   `json:"outstanding"`
+}
+
+// TCInterfaceHealthSnapshot is the interface update loop's state: how
+// many rounds ran, when the last one did, when the next retry is armed
+// for (zero when none is), and each component's recovery counters.
+type TCInterfaceHealthSnapshot struct {
+	Rounds      uint64                      `json:"rounds"`
+	LastRoundAt time.Time                   `json:"last_round_at"`
+	NextRetryAt time.Time                   `json:"next_retry_at,omitempty"`
+	Components  []TCComponentHealthSnapshot `json:"components"`
+}
+
+// recordTCRound folds one update round's per-component outcomes into the
+// health record. Unknown means the component's step did not run, so it
+// neither advances nor clears that component's state.
+func (m *tcInterfaceMonitor) recordTCRound(outcome tcUpdateOutcome, now time.Time) {
+	outcomes := [tcRetryComponentCount]tcSharedRewriteOutcome{
+		tcRetryComponentSharedRewrite: outcome.sharedRewrite,
+		tcRetryComponentGeneral:       outcome.general,
+		tcRetryComponentBypassRuleSet: outcome.bypassRuleSet,
+		tcRetryComponentFakeIPRanges:  outcome.fakeIPRanges,
+	}
+	m.health.mu.Lock()
+	defer m.health.mu.Unlock()
+	m.health.rounds++
+	m.health.lastRoundAt = now
+	for component, componentOutcome := range outcomes {
+		record := &m.health.components[component]
+		switch componentOutcome {
+		case tcSharedRewriteRecoverable:
+			record.recoverableRounds++
+			record.outstanding = true
+		case tcSharedRewriteSettled:
+			if record.outstanding {
+				record.recoveries++
+			}
+			record.outstanding = false
+		case tcSharedRewriteUnrecoverable:
+			record.outstanding = false
+		}
+	}
+}
+
+// recordTCRetrySchedule mirrors the update loop's own onScheduleChange
+// hook: the deadline the loop's single physical timer is armed for, or
+// the zero time when it is disarmed.
+func (m *tcInterfaceMonitor) recordTCRetrySchedule(deadline time.Time) {
+	m.health.mu.Lock()
+	defer m.health.mu.Unlock()
+	m.health.nextRetryAt = deadline
+}
+
+func (m *tcInterfaceMonitor) healthSnapshot() TCInterfaceHealthSnapshot {
+	m.health.mu.Lock()
+	defer m.health.mu.Unlock()
+	snapshot := TCInterfaceHealthSnapshot{
+		Rounds:      m.health.rounds,
+		LastRoundAt: m.health.lastRoundAt,
+		NextRetryAt: m.health.nextRetryAt,
+		Components:  make([]TCComponentHealthSnapshot, 0, tcRetryComponentCount),
+	}
+	for component := range m.health.components {
+		record := &m.health.components[component]
+		snapshot.Components = append(snapshot.Components, TCComponentHealthSnapshot{
+			Component:         tcRetryComponent(component).String(),
+			RecoverableRounds: record.recoverableRounds,
+			Recoveries:        record.recoveries,
+			Outstanding:       record.outstanding,
+		})
+	}
+	return snapshot
 }
 
 func (i *Inbound) startTCInterfaceMonitor() error {
@@ -236,7 +340,7 @@ const (
 // below, so it neither participates in nor disturbs the backoff any component
 // is or is not currently in. A var, not a const, so a test can substitute a
 // short interval instead of waiting on the real one.
-var tcDriftCheckInterval = 10 * time.Minute
+var tcDriftCheckInterval = 30 * time.Minute
 
 // tcSharedRewriteOutcome is what one named component of an interface update
 // reported.
@@ -369,14 +473,25 @@ func (t *tcRealRetryTimer) Expired() <-chan time.Time { return t.timer.C }
 var tcRetryTimerFactory = newTCRetryTimer
 
 func (i *Inbound) runTCInterfaceUpdates(ctx context.Context, updates <-chan struct{}) {
-	runTCInterfaceUpdateLoop(ctx, updates, i.updateTCInterfaces, logTCRetrySchedule)
+	// The recording wrappers only observe: the outcome and the schedule
+	// pass through unchanged, so the loop's behavior is identical to
+	// calling updateTCInterfaces and logTCRetrySchedule directly.
+	runTCInterfaceUpdateLoop(ctx, updates, func(ctx context.Context) tcUpdateOutcome {
+		outcome := i.updateTCInterfaces(ctx)
+		i.interfaceMonitor.recordTCRound(outcome, time.Now())
+		return outcome
+	}, func(deadline time.Time) {
+		i.interfaceMonitor.recordTCRetrySchedule(deadline)
+		logTCRetrySchedule(deadline)
+	})
 }
 
-// logTCRetrySchedule is runTCInterfaceUpdateLoop's onScheduleChange hook. There
-// is no diagnostics endpoint here to publish the next retry deadline through,
-// so the debug log is the only place the schedule is visible. Only an armed
-// deadline is worth a line: a disarm happens on essentially every healthy
-// round and says nothing.
+// logTCRetrySchedule is runTCInterfaceUpdateLoop's onScheduleChange hook.
+// The schedule is also published through the /ebpf/health snapshot
+// (recordTCRetrySchedule), but the log line stays: it is timestamped in
+// context when it happens, while the snapshot only shows the deadline
+// that is currently armed. Only an armed deadline is worth a line: a
+// disarm happens on essentially every healthy round and says nothing.
 func logTCRetrySchedule(deadline time.Time) {
 	if deadline.IsZero() {
 		return

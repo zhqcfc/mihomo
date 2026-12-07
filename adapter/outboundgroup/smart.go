@@ -731,7 +731,19 @@ func (s *Smart) Proxies() []C.Proxy {
 	return s.GetProxies(false)
 }
 
-func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool) ([]C.Proxy, bool) {
+// selectionHead describes how the first element of a filterProxies
+// result was chosen, for the selection trace in selectProxies. source is
+// one of:
+//
+//	"weighted" -- the learned ranking produced the head node
+//	"pin"      -- a stored per-target winner list produced the head node
+//	"delay"    -- neither applied; the head came from delay-order padding
+type selectionHead struct {
+	source string
+	weight float64
+}
+
+func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool) ([]C.Proxy, bool, selectionHead) {
 	blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
 	lookupTarget, extraTargets := failLookupTargets(metadata, isUDP)
 	wtFailNodes, _, _, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extraTargets...)
@@ -747,6 +759,16 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 
 	selected := make([]C.Proxy, 0, minCount+1)
 	softSkipped := false
+	head := selectionHead{source: "delay"}
+
+	// appendSelected records the head's provenance on the first append;
+	// later appends only extend the candidate list.
+	appendSelected := func(proxy C.Proxy, source string, weight float64) {
+		if len(selected) == 0 {
+			head = selectionHead{source: source, weight: weight}
+		}
+		selected = append(selected, proxy)
+	}
 
 	for i, name := range names {
 		proxy := proxyByName[name]
@@ -773,19 +795,23 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 			}
 			continue
 		}
-		selected = append(selected, proxy)
+		if weights != nil {
+			appendSelected(proxy, "weighted", w)
+		} else {
+			appendSelected(proxy, "pin", 0)
+		}
 	}
 	// a pinned candidate list is used as is, it is not padded from the rest
 	if weights == nil && len(selected) > 0 {
-		return selected, softSkipped
+		return selected, softSkipped, head
 	}
 
 	if len(selected) >= len(all) {
-		return selected, softSkipped
+		return selected, softSkipped, head
 	}
 
 	if len(selected) >= minCount {
-		return selected[:minCount], softSkipped
+		return selected[:minCount], softSkipped, head
 	}
 
 	hasPriority := len(s.policyPriority) > 0
@@ -863,7 +889,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	sort.SliceStable(filtered, func(i, j int) bool { return less(filtered[i].key, filtered[j].key) })
 
 	for _, kp := range filtered {
-		selected = append(selected, kp.proxy)
+		appendSelected(kp.proxy, "delay", 0)
 		if len(selected) >= minCount {
 			break
 		}
@@ -884,7 +910,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 			if !s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) &&
 				!excludedForHost(wtFailNodes, wtBlocked, p.Name()) &&
 				p.AliveForTestUrl(s.testUrl) && (!isUDP || p.SupportUDP()) {
-				selected = append(selected, p)
+				appendSelected(p, "delay", 0)
 			}
 			if len(selected) >= minCount {
 				break
@@ -895,7 +921,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 			for _, kp := range ranked {
 				p := kp.proxy
 				if p.AliveForTestUrl(s.testUrl) && !s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
-					selected = append(selected, p)
+					appendSelected(p, "delay", 0)
 				}
 				if len(selected) >= minCount {
 					break
@@ -909,7 +935,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 				if wtFailNodes[p.Name()] == 1 || s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
 					continue
 				}
-				selected = append(selected, p)
+				appendSelected(p, "delay", 0)
 				if len(selected) >= minCount {
 					break
 				}
@@ -926,12 +952,12 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 			}
 			if s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) &&
 				s.exitWatch.AllowFallback(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
-				selected = append(selected, p)
+				appendSelected(p, "delay", 0)
 				break
 			}
 		}
 	}
-	return selected, softSkipped
+	return selected, softSkipped, head
 }
 
 // selectProxies returns the nodes to dial and whether the target is already pinned to
@@ -967,6 +993,7 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 	if s.selected != "" {
 		for _, p := range proxies {
 			if p.Name() == s.selected {
+				s.traceSelection(metadata, p, selectionHead{source: "manual-pin"})
 				return []C.Proxy{p}, true, false
 			}
 		}
@@ -1038,8 +1065,27 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 		pinned = false
 	}
 
-	filtered, softSkipped := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, maxSelected, isUDP)
+	filtered, softSkipped, head := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, maxSelected, isUDP)
+	if len(filtered) > 0 {
+		s.traceSelection(metadata, filtered[0], head)
+	}
 	return filtered, pinned, pinned && softSkipped
+}
+
+// traceSelection emits the Smart selection decision trace: one line per
+// selection, at debug level only. The DebugEnabled check comes first so
+// at any higher level the trace costs one atomic load and no formatting
+// or allocation -- the same pattern dns/util.go uses. It exists so a
+// phone-side report of "Smart picked a strange node" carries the
+// evidence needed to classify it (cold stats, an exit-suspect deferral,
+// delay fallback) instead of starting from a guess.
+func (s *Smart) traceSelection(metadata *C.Metadata, chosen C.Proxy, head selectionHead) {
+	if !log.DebugEnabled() {
+		return
+	}
+	log.Debugln("[Smart] select group=%s target=%s node=%s weight=%.4f delay=%d source=%s",
+		s.Name(), metadata.SmartTarget, chosen.Name(), head.weight,
+		chosen.LastDelayForTestUrl(s.testUrl), head.source)
 }
 
 func (s *Smart) getPriorityFactor(proxyName string) float64 {

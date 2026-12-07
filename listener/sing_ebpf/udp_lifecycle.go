@@ -189,7 +189,36 @@ type udpSweepRound struct {
 	started       bool
 }
 
+// udpSessionsEmpty reports whether both UDP client tables are empty.
+// sharedRewrite is read without a lock, as elsewhere in the janitor: Close
+// stops and joins the janitor before clearing the field.
+func (i *Inbound) udpSessionsEmpty() bool {
+	if !i.udpClientTable.empty() {
+		return false
+	}
+	if s := i.sharedRewrite; s != nil && !s.sharedUDPClientTable.empty() {
+		return false
+	}
+	return true
+}
+
 func (i *Inbound) expireUDP(cutoff int64, round *udpSweepRound) bool {
+	if !round.started && i.udpSessionsEmpty() {
+		// No UDP sessions anywhere — the janitor's steady state on an idle
+		// device, which previously still ran the full scan every interval.
+		// The table scans below would walk empty shards, and the kernel
+		// sweeps would iterate maps whose entries belong to sessions the
+		// userspace tables track, so there is nothing for them to find
+		// either. Kernel entries orphaned by a session that expired since
+		// the last round are not lost: they age by their own timestamps
+		// and the first non-empty round sweeps them. The reply-socket pool
+		// is still reaped: its sockets outlive their sessions by design
+		// (udpReplySocketMaxIdle) and must not linger just because the
+		// tables have emptied. A round already in progress is never
+		// skipped — its snapshot may still hold clients to examine.
+		_ = i.udpReplySockets.sweepIdle(time.Now(), i.udpReplySocketIdleTimeout())
+		return false
+	}
 	if !round.started {
 		round.local = i.udpClientTable.sweepProgress(true)
 		round.shared = udpSweepProgress{}

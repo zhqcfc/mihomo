@@ -107,3 +107,28 @@ func (t *udpClientTable) sweepProgress(all bool) udpSweepProgress {
 func (t *sharedUDPClientTable) sweepProgress(all bool) udpSweepProgress {
 	return sweepProgressOf(t.clientShards[:], all)
 }
+
+// udpClientShardsEmpty reports whether every shard's sweep queue is empty —
+// the same per-shard length snapshot sweepProgressOf takes, without
+// building the progress value. The janitor uses it to skip a scan that
+// could not find anything.
+func udpClientShardsEmpty[S any](shards []udpClientShard[S]) bool {
+	for idx := range shards {
+		shard := &shards[idx]
+		shard.access.RLock()
+		empty := shard.sweep.length == 0
+		shard.access.RUnlock()
+		if !empty {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *udpClientTable) empty() bool {
+	return udpClientShardsEmpty(t.clientShards[:])
+}
+
+func (t *sharedUDPClientTable) empty() bool {
+	return udpClientShardsEmpty(t.clientShards[:])
+}

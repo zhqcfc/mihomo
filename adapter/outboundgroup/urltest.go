@@ -168,6 +168,16 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 		// tolerance
 		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) ||
 			delayExceedsTolerance(u.rankDelay(u.fastNode), u.rankDelay(fast), u.tolerance) {
+			if prev := u.fastNode; prev != nil && prev.Name() != fast.Name() {
+				// The fast node was replaced — by a health check or a delay
+				// re-ranking rather than a manual switch, which the API hook
+				// never sees. (A live pinned selection returns earlier above;
+				// reaching here means the effective member is being
+				// recomputed.) Connections still on the previous node are
+				// stale now; close them so they reconnect through the new
+				// one instead of lingering on a node the group has left.
+				ScheduleCloseStaleConnections(u.Name(), prev.Name(), fast.Name())
+			}
 			u.fastNode = fast
 		}
 		return u.fastNode, nil

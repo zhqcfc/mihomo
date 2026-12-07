@@ -15,7 +15,8 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/component/dialer"
-	"github.com/metacubex/mihomo/component/iface"
+	"github.com/metacubex/mihomo/component/netchange"
+	"github.com/metacubex/mihomo/component/power"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -51,6 +52,7 @@ type Listener struct {
 
 	networkUpdateMonitor    tun.NetworkUpdateMonitor
 	defaultInterfaceMonitor tun.DefaultInterfaceMonitor
+	backgroundNetwork       *power.NetworkSource
 	packageManager          tun.PackageManager
 	autoRedirect            tun.AutoRedirect
 	autoRedirectOutputMark  int32
@@ -182,6 +184,11 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	}
 	if len(options.Inet6RouteExcludeAddress) > 0 {
 		routeExcludeAddress = append(routeExcludeAddress, options.Inet6RouteExcludeAddress...)
+	}
+	if ebpfExclude := ebpfRouteExcludeAddress(options.Inet4Address, options.Inet6Address); len(ebpfExclude) > 0 {
+		routeExcludeAddress = append(routeExcludeAddress, ebpfExclude...)
+		log.Infoln("[TUN] keeping %d prefix(es) off auto-route so the eBPF inbound bypass stays direct: %s",
+			len(ebpfExclude), prefixesText(ebpfExclude))
 	}
 	inet4RouteExcludeAddress := common.Filter(routeExcludeAddress, func(it netip.Prefix) bool {
 		return it.Addr().Is4()
@@ -364,20 +371,24 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			return
 		}
 		l.defaultInterfaceMonitor = defaultInterfaceMonitor
+		backgroundNetwork := power.NewNetworkSource()
+		l.backgroundNetwork = backgroundNetwork
 		defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, event int) {
+			backgroundNetwork.SetAvailable(defaultInterface != nil)
 			if defaultInterface != nil {
 				log.Warnln("[TUN] default interface changed by monitor, => %s", defaultInterface.Name)
+				netchange.Notify()
 			} else {
 				log.Errorln("[TUN] default interface lost by monitor")
+				netchange.NotifyUnavailable()
 			}
-			iface.FlushCache()
-			resolver.ResetConnection() // reset resolver's connection after default interface changed
 		})
 		err = defaultInterfaceMonitor.Start()
 		if err != nil {
 			err = E.Cause(err, "start DefaultInterfaceMonitor")
 			return
 		}
+		l.backgroundNetwork.SetAvailable(defaultInterfaceMonitor.DefaultInterface() != nil)
 
 		if options.AutoDetectInterface {
 			l.cDialerInterfaceFinder = &cDialerInterfaceFinder{
@@ -489,6 +500,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		err = E.Cause(err, "configure tun interface")
 		return
 	}
+	tunIf = guardTunClose(tunIf)
 
 	l.dnsServerIp = dnsServerIp
 	// after tun.New sing-tun has set DNS to TUN interface
@@ -547,6 +559,8 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	if !l.options.AutoDetectInterface {
 		resolver.ResetConnection()
 	}
+
+	publishTunRouteClaim(&tunOptions)
 
 	if options.FileDescriptor != 0 {
 		tunName = fmt.Sprintf("%s(fd=%d)", tunName, options.FileDescriptor)
@@ -677,6 +691,8 @@ func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []
 
 func (l *Listener) Close() error {
 	l.closed = true
+	_ = l.backgroundNetwork.Close()
+	clearTunRouteClaim()
 	resolver.RemoveSystemDnsBlacklist(l.dnsServerIp...)
 	if l.autoRedirectOutputMark != 0 {
 		dialer.DefaultRoutingMark.CompareAndSwap(l.autoRedirectOutputMark, 0)

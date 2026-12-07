@@ -89,10 +89,30 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Snapshot the effective member before the switch. If it changed,
+	// connections dialed through the old member are stale: they would stay
+	// on it until they end on their own, so arrange for them to be closed
+	// and reconnect through the new selection (switch-follow). Comparing
+	// Now() before and after covers Selector, Fallback and URLTest, whose
+	// effective member is not always the name that was set (a pinned
+	// URLTest node that is dead resolves to the fastest alive one), and
+	// pinned Smart, whose Now() is the pin.
+	group, isGroup := proxy.Adapter().(outboundgroup.ProxyGroup)
+	var nowBefore string
+	if isGroup {
+		nowBefore = group.Now()
+	}
+
 	if err := selector.Set(req.Name); err != nil {
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, newError(fmt.Sprintf("Selector update error: %s", err.Error())))
 		return
+	}
+
+	if isGroup {
+		if nowAfter := group.Now(); nowAfter != nowBefore {
+			outboundgroup.ScheduleCloseStaleConnections(proxy.Name(), nowBefore, nowAfter)
+		}
 	}
 
 	cachefile.Cache().SetSelected(proxy.Name(), req.Name)
